@@ -1,0 +1,79 @@
+name: Deploy browser build to GitHub Pages
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - "web/**"
+      - "README.md"
+      - "README.zh-CN.md"
+      - "tools/render-about.mjs"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# A newer run supersedes an older one. Letting both finish means whichever
+# finishes LAST wins, which is not necessarily the newest commit: re-running an
+# old run replays that old commit, and it can land after a newer push and quietly
+# put the site back. Cancelling is safe here because the site is static, so there
+# is no half-finished state to protect.
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v5
+
+      # The site is static; the only build step renders the about pages (below). Guard
+      # against publishing a personal photo, omitting a donor profile, or
+      # shipping stale PWA metadata/offline asset paths.
+      # The parentheses matter: without them -print binds to the last -iname only.
+      - name: Check the site contains no photos
+        run: |
+          found=$(find web \( -iname '*.heic' -o -iname '*.heif' \) -print)
+          if [ -n "$found" ]; then
+            echo "::error::web/ contains photo files; they must not be published"
+            echo "$found"
+            exit 1
+          fi
+
+      - name: Check the donor profiles are present
+        run: |
+          for f in web/profiles/index.json web/profiles/48-12.zip web/profiles/45-15.zip; do
+            test -s "$f" || { echo "::error::missing $f"; exit 1; }
+          done
+
+      # Any Image and Find Faces run from this site, not a CDN: the two MediaPipe models (hash-checked)
+      # and the MediaPipe runtime (integrity-checked npm release) are fetched into web/ here.
+      - name: Fetch the Find Faces models and runtime
+        run: python3 tools/build_web_assets.py
+
+      - name: Check the PWA is internally consistent
+        run: node tests/web/check-pwa.mjs
+
+      # "About this page": the READMEs rendered by GitHub's Markdown API, not committed.
+      - name: Render the about pages
+        run: node tools/render-about.mjs
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+
+      # enablement turns Pages on if it is not already, so a fresh clone of this
+      # repo deploys without anyone visiting the settings page first.
+      - uses: actions/configure-pages@v5
+        with:
+          enablement: true
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: web
+      - id: deploy
+        uses: actions/deploy-pages@v4
